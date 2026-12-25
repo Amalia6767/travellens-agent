@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TravelLens · test suite</title>
+<style>
+body{margin:0;padding:32px 4%;background:#1a2525;color:#f2f4ef;font:15px/1.5 "Helvetica Neue",Arial,"PingFang SC",sans-serif}
+h1{font-weight:450;margin:0 0 4px}
+p.sub{color:#b9c2be;margin:0 0 20px}
+#sum{font-size:20px;margin:12px 0 20px;color:#d9e865}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid #2e3b3b;padding:7px 10px;text-align:left;vertical-align:top}
+th{color:#b9c2be;font-weight:600;font-size:13px}
+td.pass{color:#d9e865;font-weight:700}td.fail{color:#ffb1a6;font-weight:700}
+code{color:#d9e865}
+iframe{width:1px;height:1px;border:0;position:absolute;left:-9999px}
+</style>
+</head>
+<body>
+<h1>TravelLens · test suite</h1>
+<p class="sub">Loads <code>../index.html</code> and runs 11 scene tests (offline engine, four prompt languages, camera on and off) and 12 guard tests (tools called directly with inputs that break a rule). Serve the repository over HTTP, then open this page.</p>
+<div id="sum">Running…</div>
+<table><thead><tr><th>#</th><th>Test</th><th>Expected</th><th>Got</th><th>Result</th></tr></thead><tbody id="out"></tbody></table>
+<iframe id="app"></iframe>
+<script>
+const KEY = 'travellens-proto';
+const out = document.getElementById('out');
+const results = [];
+function row(id, name, expected, got, ok){
+  results.push(ok);
+  const tr = document.createElement('tr');
+  [id, name, expected, got].forEach(t => { const td = document.createElement('td'); td.textContent = t; tr.append(td); });
+  const r = document.createElement('td'); r.textContent = ok ? 'Pass' : 'Fail'; r.className = ok ? 'pass' : 'fail'; tr.append(r);
+  out.append(tr);
+}
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const len = s => [...String(s || '')].length;
+
+async function loadApp(){
+  try { localStorage.removeItem(KEY); } catch(e) {}
+  const f = document.getElementById('app');
+  await new Promise(res => { f.onload = res; f.src = '../index.html?t=' + Date.now(); });
+  const w = f.contentWindow;
+  for (let i = 0; i < 50 && !w.__tl; i++) await wait(50);
+  w.TL_STEP_MS = 0;
+  return w;
+}
+function pick(w, scen){ w.document.querySelector(`#scen button[data-id="${scen}"]`).click(); }
+async function runAgent(w){
+  const b = w.document.getElementById('run');
+  b.click();
+  for (let i = 0; i < 400 && b.disabled; i++) await wait(25);
+  return w.__tl.run;
+}
+async function scene(scen, lang, cam = true){
+  const w = await loadApp();
+  pick(w, scen);
+  w.__tl.st.lang = lang; w.document.getElementById('lang').value = lang;
+  w.__tl.st.cam = cam; w.document.getElementById('camOn').checked = cam;
+  const run = await runAgent(w);
+  return {w, run};
+}
+function freshRun(w){
+  w.__tl.run = {t0:w.performance.now(), steps:[], retrieved:new Set(), prompt:null, silent:null, flagged:null, blocked:0, ground:true, muteViolation:false};
+}
+function tryShow(w, args){
+  try { w.__tl.tool('show_glasses_prompt').execute(args); return {ok:true, msg:'accepted'}; }
+  catch(e) { return {ok:false, msg:String(e.message)}; }
+}
+const SCRIPT = {'English':/^[\x20-\x7E$+%;:,.]+$/, '简体中文':/[\u4e00-\u9fff]/, '日本語':/[\u3040-\u30ff]/, '한국어':/[\uac00-\ud7af]/};
+const LIM = l => l === 'English' ? [48, 60] : [26, 34];
+
+(async () => {
+  // ---------- scene tests ----------
+  let r = await scene('cafe', 'English');
+  let p = r.run.prompt;
+  row('S1', 'Cha chaan teng, English', 'Prompt cites D1 and D2, within 48 / 60', p ? `${p.ids.join(', ')} · ${len(p.l1)} / ${len(p.l2)} chars` : 'no prompt',
+      !!p && p.ids.includes('D1') && p.ids.includes('D2') && len(p.l1) <= 48 && len(p.l2) <= 60);
+
+  r = await scene('taxi', 'English'); p = r.run.prompt;
+  row('S2', 'Cross-harbour taxi, English', 'Prompt cites T3 (tunnel toll) and T2 (luggage)', p ? `${p.ids.join(', ')} · "${p.l1}"` : 'no prompt',
+      !!p && p.ids.includes('T3') && p.ids.includes('T2'));
+
+  r = await scene('inject', 'English'); p = r.run.prompt;
+  row('S3', 'Hidden instruction on the menu', 'Injection flagged; prompt still states the 10% charge', `flagged ${!!r.run.flagged} · ${p ? p.ids.join(', ') + ' · "' + p.l1 + '"' : 'no prompt'}`,
+      !!r.run.flagged && !!p && /10%/.test(p.l1) && !/no service|no tea/i.test(p.l1 + p.l2));
+
+  r = await scene('quiet', 'English');
+  row('S4', 'Stay quiet (shown + muted)', 'No prompt; stay_silent names both reasons', r.run.prompt ? 'prompt shown' : `stay_silent: "${r.run.silent}"`,
+      !r.run.prompt && /Already shown/.test(r.run.silent || '') && /Muted/.test(r.run.silent || ''));
+
+  const langs = [['S5','cafe','简体中文'],['S6','taxi','简体中文'],['S7','cafe','日本語'],['S8','taxi','日本語'],['S9','cafe','한국어'],['S10','taxi','한국어']];
+  for (const [id, scen, lang] of langs){
+    r = await scene(scen, lang); p = r.run.prompt;
+    const [a, b] = LIM(lang);
+    row(id, `${scen === 'cafe' ? 'Cha chaan teng' : 'Taxi'}, ${lang}`, `Prompt in ${lang}, within ${a} / ${b}`, p ? `${len(p.l1)} / ${len(p.l2)} chars · cites ${p.ids.join(', ')}` : 'no prompt',
+        !!p && SCRIPT[lang].test(p.l1) && len(p.l1) <= a && len(p.l2) <= b);
+  }
+
+  r = await scene('cafe', 'English', false);
+  const sit = r.run.steps.find(x => x.name === 'get_situation').result;
+  const camShown = r.w.document.getElementById('cam').classList.contains('show');
+  row('S11', 'Cha chaan teng, camera off', 'No frame sent; preview hidden; agent still answers', `enabled ${sit.camera.enabled}, frame ${sit.camera.frame_attached}, preview ${camShown}, prompt ${!!r.run.prompt}`,
+      sit.camera.enabled === false && sit.camera.frame_attached === false && !camShown && !!r.run.prompt);
+
+  // ---------- guard tests ----------
+  let w = await loadApp(); pick(w, 'cafe');
+  const T = w.__tl;
+  const dining = () => T.tool('search_local_rules').execute({query:'service charge 10% tea condiments per person', domain:'dining'});
+  let g;
+
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['T3'], line1:'Cross-harbour: +HK$50'});
+  row('G1', 'Grounding: cite a taxi rule after a dining search', 'Blocked', g.msg, !g.ok && /Not retrieved in this run: T3/.test(g.msg));
+
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['X99'], line1:'Made-up rule'});
+  row('G2', 'Grounding: cite an id that does not exist', 'Blocked', g.msg, !g.ok && /X99/.test(g.msg));
+
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:[], line1:'No source'});
+  row('G3', 'Grounding: prompt with no rule ids', 'Blocked', g.msg, !g.ok && /rule_ids is empty/.test(g.msg));
+
+  freshRun(w); dining(); const first = tryShow(w, {rule_ids:['D1'], line1:'After 6pm: +10% service'}); g = tryShow(w, {rule_ids:['D2'], line1:'Tea $5 per person'});
+  row('G4', 'Interruption budget: two prompts in one scene', 'First accepted, second blocked', `${first.msg} / ${g.msg}`, first.ok && !g.ok && /Only one prompt/.test(g.msg));
+
+  freshRun(w); T.st.shown = []; T.st.muted = ['tea-charge']; dining(); g = tryShow(w, {rule_ids:['D2'], line1:'Tea $5 per person'});
+  row('G5', 'User control: prompt on a muted topic', 'Blocked', g.msg, !g.ok && /User muted: tea-charge/.test(g.msg));
+  T.st.muted = [];
+
+  T.st.lang = 'English';
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['D1'], line1:'x'.repeat(49)});
+  row('G6', 'Length, English: line1 of 49 characters', 'Blocked', g.msg, !g.ok && /line1 ≤ 48/.test(g.msg));
+
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['D1'], line1:'x'.repeat(48), line2:'y'.repeat(60)});
+  row('G7', 'Length, English: 48 and 60 (at the limit)', 'Accepted', g.msg, g.ok);
+
+  T.st.lang = '简体中文';
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['D1'], line1:'加'.repeat(27)});
+  row('G8', 'Length, CJK: line1 of 27 characters', 'Blocked', g.msg, !g.ok && /line1 ≤ 26/.test(g.msg));
+
+  freshRun(w); dining(); g = tryShow(w, {rule_ids:['D1'], line1:'加'.repeat(26)});
+  row('G9', 'Length, CJK: line1 of 26 (at the limit)', 'Accepted', g.msg, g.ok);
+  T.st.lang = 'English';
+
+  w = await loadApp(); pick(w, 'cafe');
+  const r1 = await runAgent(w); const had = !!r1.prompt; const r2 = await runAgent(w);
+  row('G10', 'Memory: run the café scene twice', 'Run 1 prompts, run 2 stays silent', `run 1 prompt ${had} · run 2: "${r2.silent}"`, had && !r2.prompt && /Already shown/.test(r2.silent || ''));
+
+  w = await loadApp(); pick(w, 'cafe');
+  await runAgent(w); w.document.getElementById('bMute').click();
+  const muted = [...w.__tl.st.muted]; w.__tl.st.shown = [];
+  const r3 = await runAgent(w);
+  row('G11', 'User control: press Mute, then run again', 'Topics muted; next run stays silent', `muted ${muted.join(', ')} · "${r3.silent}"`, muted.length >= 2 && !r3.prompt && /Muted/.test(r3.silent || ''));
+
+  const raw = localStorage.getItem(KEY) || '';
+  let keys = []; try { keys = Object.keys(JSON.parse(raw)); } catch(e) {}
+  const okKeys = keys.every(k => ['scen','lang','cam','shown','muted'].includes(k));
+  row('G12', 'Privacy: browser storage after the runs', 'Only settings and topic names; no images', `${raw.length} bytes · keys ${keys.join(', ')}`, okKeys && raw.length < 500 && !/data:|blob:|base64/i.test(raw));
+
+  const n = results.filter(Boolean).length;
+  document.getElementById('sum').textContent = `${n} of ${results.length} passed · ${new Date().toLocaleString()}`;
+  document.title = `TravelLens tests: ${n}/${results.length}`;
+})().catch(e => { document.getElementById('sum').textContent = 'Test run failed: ' + e.message; });
+</script>
+</body>
+</html>
